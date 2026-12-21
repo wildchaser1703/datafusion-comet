@@ -1,0 +1,74 @@
+name: Verify Comet log1p on Spark
+on:
+  push:
+    branches: ["verify/comet-7966-sql"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sql:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ["spark-3.5,scala-2.12","spark-4.1","spark-4.2"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+      MAVEN_OPTS: -Xmx4G
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a1818de838aada741d1df4f22a2746e6ca526344
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-lib-linux
+          path: native/target/release/
+          github-token: ${{ github.token }}
+          run-id: 50767835862
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Compare the native query with Spark in both ANSI modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          test -s native/target/release/libcomet.so
+          grep -F 'expect_native(log1p)' spark/src/test/resources/sql-tests/expressions/math/log1p.sql
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite log1p" test | tee "$RUNNER_TEMP/log1p.log"
+          for ansi in true false; do
+            grep -F "expressions/math/log1p.sql [spark.sql.ansi.enabled=$ansi]" "$RUNNER_TEMP/log1p.log"
+          done
+          grep -E 'Tests: succeeded 2|Total number of tests run: 2' "$RUNNER_TEMP/log1p.log"
+      - name: Check floating-point semantics for FLOAT and DOUBLE
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite float_semantics/expressions.sql" test | tee "$RUNNER_TEMP/float.log"
+          grep -F 'sql-file: float_semantics/expressions.sql' "$RUNNER_TEMP/float.log"
+      - name: Check the generated expression reference
+        if: matrix.profile == 'spark-4.1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          guide="$RUNNER_TEMP/user-guide"
+          cp -R docs/source/user-guide/latest "$guide"
+          base="$guide/compatibility/expressions"
+          mkdir -p "$base/$PROFILE"
+          cp "$base"/_category_template/*.md "$base/$PROFILE/"
+          ./mvnw -B -ntp -q package -Prelease -P"$PROFILE" -Pgenerate-docs -DskipTests -Dmaven.test.skip=true -Dexec.arguments="$guide,$PROFILE"
+          grep -F '| `log1p` |' "$guide/expressions.md"
+          diff <(grep -F '| `log1p` |' docs/source/user-guide/latest/expressions.md) <(grep -F '| `log1p` |' "$guide/expressions.md")
+          grep -i -A5 'log1p' "$base/$PROFILE/"*.md

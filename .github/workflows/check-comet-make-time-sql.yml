@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           export SPARK_HOME="$PWD"
           test -s native/target/release/libcomet.so
-          test "$(git rev-parse HEAD:native)" = "ed0683ed2db0fca381fd06c6b5997e157c973a47"
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD:native)" = "ed0683ed2db0fca381fd06c6b5997e157c973a47"
           cp .github/make-time-7980/make_time.sql spark/src/test/resources/sql-tests/expressions/datetime/make_time.sql
           log="$RUNNER_TEMP/before.log"
           if dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
@@ -75,4 +75,4 @@ jobs:
             grep -F "expressions/datetime/make_time.sql [spark.sql.ansi.enabled=$ansi]" "$log"
           done
           grep -F "does not contain 'DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION'" "$log"
-          grep -F 'Invalid value for SecondOfMinute (valid values 0 - 59): 0' "$log" | head -3 || grep -m1 -F 'SecondOfMinute' "$log"
+          grep -m3 -F 'Invalid value for SecondOfMinute (valid values 0 - 59): 0' "$log"

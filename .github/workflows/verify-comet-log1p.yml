@@ -1,0 +1,68 @@
+name: Verify Comet log1p on Spark
+on:
+  push:
+    branches: ["verify/comet-7966-dispatch"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sql:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ["spark-4.1"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+      MAVEN_OPTS: -Xmx4G
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 8256cb5335dba8096619897f3100dc60462cbdcb
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-lib-linux
+          path: native/target/release/
+          github-token: ${{ github.token }}
+          run-id: 50765819383
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Compare the dispatch query with Spark in both ANSI modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          test -s native/target/release/libcomet.so
+          grep -F 'expect_dispatch(log1p)' spark/src/test/resources/sql-tests/expressions/math/log1p.sql
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite log1p" test | tee "$RUNNER_TEMP/log1p.log"
+          for ansi in true false; do
+            grep -F "expressions/math/log1p.sql [spark.sql.ansi.enabled=$ansi]" "$RUNNER_TEMP/log1p.log"
+          done
+          grep -E 'Tests: succeeded 2|Total number of tests run: 2' "$RUNNER_TEMP/log1p.log"
+      - name: Verify dispatch cannot satisfy the native assertion
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          fixture=spark/src/test/resources/sql-tests/expressions/math/log1p.sql
+          sed -i 's/expect_dispatch(log1p)/expect_native(log1p)/' "$fixture"
+          if ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
+              -Dsuites="org.apache.comet.CometSqlFileTestSuite log1p" test > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "The native assertion unexpectedly passed on dispatch"
+            exit 1
+          fi
+          grep -F 'to run as a native expression but it ran through the JVM' "$RUNNER_TEMP/negative.log" || {
+            tail -60 "$RUNNER_TEMP/negative.log"
+            exit 1
+          }

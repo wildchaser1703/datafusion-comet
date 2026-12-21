@@ -26,8 +26,16 @@ jobs:
   sql:
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        profile: ["spark-3.5,scala-2.12","spark-4.1","spark-4.2"]
+        include:
+          - { profile: "spark-3.5,scala-2.12", java: "17" }
+          - { profile: "spark-4.0", java: "17" }
+          - { profile: "spark-4.0", java: "21" }
+          - { profile: "spark-4.1", java: "17" }
+          - { profile: "spark-4.1", java: "21" }
+          - { profile: "spark-4.2", java: "17" }
+          - { profile: "spark-4.3", java: "17" }
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     container:
@@ -42,33 +50,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: a1818de838aada741d1df4f22a2746e6ca526344
+          ref: f3b6099c945bf6860453c32adc5a25bdbcc49fba
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           # Pin the native library produced by the separate Comet CI run below.
-          artifact-ids: '17426185329'
+          artifact-ids: '17448250033'
           merge-multiple: true
           path: native/target/release/
           github-token: ${{ github.token }}
-          run-id: 50767835862
+          run-id: 50817426672
       - uses: ./.github/actions/setup-builder
         with:
           rust-version: stable
-          jdk-version: '17'
+          jdk-version: ${{ matrix.java }}
       - name: Compare the native query with Spark in both ANSI modes
         shell: bash
         run: |
           set -euo pipefail
           export SPARK_HOME="$PWD"
+          java -version
           test -s native/target/release/libcomet.so
+          test "$(cat .git/HEAD)" = "f3b6099c945bf6860453c32adc5a25bdbcc49fba"
+          grep -F 'git+https://github.com/apache/datafusion-spark?rev=1a20c3ccbb88d99259207bbe175167d2667e83f3' native/Cargo.lock
           grep -F 'expect_native(log1p)' spark/src/test/resources/sql-tests/expressions/math/log1p.sql
           dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
             -Dsuites="org.apache.comet.CometSqlFileTestSuite log1p" test | tee "$RUNNER_TEMP/log1p.log"
           for ansi in true false; do
             grep -F "expressions/math/log1p.sql [spark.sql.ansi.enabled=$ansi]" "$RUNNER_TEMP/log1p.log"
           done
-          grep -E 'Tests: succeeded 2|Total number of tests run: 2' "$RUNNER_TEMP/log1p.log"
+          grep -F 'Tests: succeeded 2, failed 0, canceled 0, ignored 0, pending 0' "$RUNNER_TEMP/log1p.log"
       - name: Check floating-point semantics for FLOAT and DOUBLE
         shell: bash
         run: |
@@ -77,12 +88,13 @@ jobs:
           dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
             -Dsuites="org.apache.comet.CometSqlFileTestSuite float_semantics/expressions.sql" test | tee "$RUNNER_TEMP/float.log"
           grep -F 'sql-file: float_semantics/expressions.sql' "$RUNNER_TEMP/float.log"
+          grep -F 'Tests: succeeded 1, failed 0, canceled 0, ignored 0, pending 0' "$RUNNER_TEMP/float.log"
       - name: Check the generated expression reference
         env:
           LANG: C.UTF-8
           LC_ALL: C.UTF-8
           MAVEN_OPTS: -Xmx4G -Dfile.encoding=UTF-8
-        if: matrix.profile == 'spark-4.1'
+        if: matrix.profile == 'spark-4.1' && matrix.java == '17'
         shell: bash
         run: |
           set -euo pipefail

@@ -46,7 +46,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: native-lib-linux
+          # Pin the native library produced by the separate Comet CI run below.
+          artifact-ids: '17424298651'
+          merge-multiple: true
           path: native/target/release/
           github-token: ${{ github.token }}
           run-id: 50765819383

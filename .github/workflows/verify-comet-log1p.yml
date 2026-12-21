@@ -59,10 +59,16 @@ jobs:
             -Dsuites="org.apache.comet.CometSqlFileTestSuite float_semantics/expressions.sql" test | tee "$RUNNER_TEMP/float.log"
           grep -F 'sql-file: float_semantics/expressions.sql' "$RUNNER_TEMP/float.log"
       - name: Check the generated expression reference
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+          MAVEN_OPTS: -Xmx4G -Dfile.encoding=UTF-8
         if: matrix.profile == 'spark-4.1'
         shell: bash
         run: |
           set -euo pipefail
+          export JAVA_TOOL_OPTIONS="$JAVA_TOOL_OPTIONS -Dfile.encoding=UTF-8"
+          java -XshowSettings:properties -version 2>&1 | grep file.encoding
           guide="$RUNNER_TEMP/user-guide"
           cp -R docs/source/user-guide/latest "$guide"
           base="$guide/compatibility/expressions"

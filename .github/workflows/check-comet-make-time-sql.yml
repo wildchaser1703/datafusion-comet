@@ -1,0 +1,78 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Check make_time against Spark
+on:
+  push:
+    branches: ["verify/comet-7980-before-make-time"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sql:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ["spark-4.1"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+      MAVEN_OPTS: -Xmx4G
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          # This build has the same native/ tree as 01bf7951e1.
+          artifact-ids: '17424298651'
+          merge-multiple: true
+          path: native/target/release/
+          github-token: ${{ github.token }}
+          run-id: 50765819383
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Reproduce the missing Spark error identifier before switching kernels
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          test -s native/target/release/libcomet.so
+          test "$(git rev-parse HEAD:native)" = "ed0683ed2db0fca381fd06c6b5997e157c973a47"
+          cp .github/make-time-7980/make_time.sql spark/src/test/resources/sql-tests/expressions/datetime/make_time.sql
+          log="$RUNNER_TEMP/before.log"
+          if dev/ci/mvn-retry.sh ./mvnw -B -ntp -Prelease -P"$PROFILE" -Dtest=none \
+              -Dsuites="org.apache.comet.CometSqlFileTestSuite make_time.sql" test > "$log" 2>&1; then
+            echo "Unexpected success with the original Comet kernel"
+            tail -60 "$log"
+            exit 1
+          fi
+          tail -80 "$log"
+          for ansi in true false; do
+            grep -F "expressions/datetime/make_time.sql [spark.sql.ansi.enabled=$ansi]" "$log"
+          done
+          grep -F "does not contain 'DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION'" "$log"
+          grep -F 'Invalid value for SecondOfMinute (valid values 0 - 59): 0' "$log" | head -3 || grep -m1 -F 'SecondOfMinute' "$log"

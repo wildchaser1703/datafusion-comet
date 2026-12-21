@@ -15,37 +15,44 @@
 # specific language governing permissions and limitations
 # under the License.
 
-name: Check Comet make_time registration and datetime expressions
+name: Recheck Scala syntax on the make_time patch
 on:
   push:
     branches: ["verify/comet-7980-sql-make-time"]
 permissions:
   contents: read
-env:
-  REVISION: 572a250069f449e37652963fcfbe3774218113a5
 jobs:
-  rust:
+  scalafix-syntactic:
+    name: Lint Scala (syntactic)
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    container:
-      image: amd64/rust
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
+    timeout-minutes: 13
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.REVISION }}
+          ref: 572a250069f449e37652963fcfbe3774218113a5
           persist-credentials: false
-      - uses: ./.github/actions/setup-builder
+      - uses: coursier/setup-action@v3
         with:
-          rust-version: stable
-          jdk-version: '17'
-      - name: Test the registration paths and temporal expressions
-        working-directory: native
+          jvm: temurin:21
+          apps: ""
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
+      - name: Fetch scalafix
         shell: bash
         run: |
           set -eu
-          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
-          cargo test --locked -p datafusion-comet-spark-expr --test test_udf_registration
-          cargo test --locked -p datafusion-comet-spark-expr --lib datetime_funcs::
-          cargo check --locked -p datafusion-comet-spark-expr --bench make_time
+          for attempt in 1 2 3; do
+            if timeout 180 cs launch scalafix:0.14.6 -- --version; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+      - name: Run syntactic scalafix check (no compile)
+        run: |
+          cs launch --mode offline scalafix:0.14.6 -- \
+            --check \
+            --syntactic \
+            --config .scalafix-syntactic.conf \
+            --exclude '**/target/**' \
+            spark

@@ -1,0 +1,82 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Compare make_time in Comet and datafusion-spark
+on:
+  push:
+    branches: ["verify/comet-7980-make-time"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [differential, benchmark]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    container:
+      image: amd64/rust
+    env:
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - uses: actions/cache/restore@v6
+        if: matrix.check == 'benchmark'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Set up comparison on the unchanged kernel
+        shell: bash
+        run: |
+          set -eu
+          rustc -Vv
+          lscpu
+          test "$(git hash-object native/spark-expr/src/datetime_funcs/make_time.rs)" = "ec95d190446383a23393a4a04038ee6baace6c28"
+          cp .github/make-time-7980/make_time_diff.rs native/spark-expr/tests/
+          cp .github/make-time-7980/make_time.rs native/spark-expr/benches/
+          echo "LD_LIBRARY_PATH=$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      - name: Compare outputs, nulls and failing fields directly without coercion
+        if: matrix.check == 'differential'
+        working-directory: native
+        run: cargo test --locked -p datafusion-comet-spark-expr --test make_time_diff -- --nocapture
+      - name: Benchmark both UDFs on the same arrays in both orders
+        if: matrix.check == 'benchmark'
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench make_time -- --noplot --sample-size 30 --warm-up-time 1 --measurement-time 2)
+          cargo bench "${args[@]}" --save-baseline forward
+          REVERSE=1 cargo bench "${args[@]}" --save-baseline reverse
+          python3 - <<'PY'
+          import glob, json
+          for f in sorted(glob.glob('target/criterion/**/estimates.json', recursive=True)):
+              if '/forward/' in f or '/reverse/' in f:
+                  estimate=json.load(open(f))['median']
+                  print("BENCH_NS", f, estimate['point_estimate'], estimate['confidence_interval'])
+          PY

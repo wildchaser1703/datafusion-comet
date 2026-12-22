@@ -1,0 +1,81 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Compare xxhash64 routing for Comet 7764
+on:
+  push:
+    branches: ["verify/comet-7764-xxhash64"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: github.repository == 'wildchaser1703/datafusion-comet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    container:
+      image: amd64/rust
+    env:
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Measure main and the candidate with seed 42
+        shell: bash
+        working-directory: native
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          rustc -Vv
+          lscpu
+          src=spark-expr/src/hash_funcs/xxhash64.rs
+          test "$(git hash-object "$src")" = "a11a98256c6a97d6f58338ec6450b73a01699249"
+          cp ../.github/xxhash64-7764/bench.rs spark-expr/benches/xxhash64.rs
+          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 -- 'xxhash64_routing/.*/default$' --noplot --sample-size 20 --warm-up-time 0.5 --measurement-time 1)
+          cargo bench "${args[@]}" --save-baseline main
+          cp ../.github/xxhash64-7764/candidate.rs "$src"
+          git diff -- "$src"
+          cargo bench "${args[@]}" --save-baseline candidate
+          cargo bench "${args[@]}" --save-baseline repeat
+          python3 - <<'PY'
+          import glob, json
+          files = sorted(glob.glob("target/criterion/xxhash64_routing/**/main/estimates.json", recursive=True))
+          assert len(files) == 36, files
+          for f in files:
+              vals = []
+              for tag in ['main','candidate','repeat']:
+                  e = json.load(open(f.replace('/main/', f'/{tag}/')))['median']
+                  ci = e['confidence_interval']
+                  vals.append([round(e['point_estimate'], 1), round(ci['lower_bound'],1), round(ci['upper_bound'],1)])
+              print("BENCH_NS", f, json.dumps(vals))
+          PY
+      - name: Check the candidate against Comet's differential tests
+        working-directory: native
+        run: |
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cargo test --locked --profile ci -p datafusion-comet-spark-expr --lib xxhash64

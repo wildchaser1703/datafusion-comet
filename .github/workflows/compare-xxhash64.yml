@@ -1,0 +1,105 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Compare xxhash64 routing for Comet 7764
+on:
+  push:
+    branches: ["verify/comet-8048-routing"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: github.repository == 'wildchaser1703/datafusion-comet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: amd64/rust
+    env:
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Check source and run the xxhash64 regression suite
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          gitw() { git -c safe.directory="$GITHUB_WORKSPACE" "$@"; }
+          gitw log -4 --oneline
+          test "$(gitw rev-parse HEAD~2)" = "06a63b7b88fed413bc962f89e94163420c13d0f3"
+          test "$(gitw rev-parse HEAD~3)" = "01bf7951e14969a479a338820143e9b42cf92dcc"
+          gitw diff --exit-code HEAD^ -- .
+          gitw diff --check HEAD~3 HEAD^ -- .
+          cargo fmt --all -- --check
+          cargo test --locked --profile ci -p datafusion-comet-spark-expr --lib xxhash64
+      - name: Measure main twice and compare the candidate and both kernels
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          gitw() { git -c safe.directory="$GITHUB_WORKSPACE" "$@"; }
+          rustc -Vv
+          lscpu
+          src=spark-expr/src/hash_funcs/xxhash64.rs
+          tests=spark-expr/src/hash_funcs/xxhash64_diff.rs
+          for file in "$src" "$tests"; do gitw show "HEAD~3:native/$file" > "$file"; done
+          test "$(git hash-object "$src")" = "a11a98256c6a97d6f58338ec6450b73a01699249"
+          test "$(git hash-object "$tests")" = "1ff6bc836b4f34da302d9de7cab7346f319268e9"
+          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 --)
+          settings=(--noplot --sample-size 30 --warm-up-time 1 --measurement-time 2)
+          for tag in main repeat; do
+            cargo bench "${args[@]}" 'xxhash64_routing/.*/default$' "${settings[@]}" --save-baseline "$tag"
+          done
+          for file in "$src" "$tests"; do gitw show "HEAD^:native/$file" > "$file"; done
+          gitw diff --exit-code HEAD^ -- .
+          cargo bench "${args[@]}" 'xxhash64_routing/' "${settings[@]}" --save-baseline pr
+          cargo bench "${args[@]}" 'xxhash64_routing/.*/default$' "${settings[@]}" --save-baseline repeat_pr
+          python3 - <<'PY'
+          import glob, json
+          files = sorted(glob.glob("target/criterion/xxhash64_routing/**/default/main/estimates.json", recursive=True))
+          assert len(files) == 68, files
+          for f in files:
+              vals = []
+              for tag in ['default/main','default/repeat','default/pr','default/repeat_pr','comet/pr','spark/pr']:
+                  e = json.load(open(f.replace('/default/main/', f'/{tag}/')))['median']
+                  ci = e['confidence_interval']
+                  vals.append([round(e['point_estimate'], 1), round(ci['lower_bound'],1), round(ci['upper_bound'],1)])
+              print("BENCH_NS", f, json.dumps(vals))
+          PY
+      - name: Check all spark-expr targets with Clippy and run the crate tests
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cargo clippy --locked --profile ci -p datafusion-comet-spark-expr --all-targets -- -D warnings
+          cargo test --locked --profile ci -p datafusion-comet-spark-expr --lib

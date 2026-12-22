@@ -56,10 +56,10 @@ jobs:
           src=spark-expr/src/hash_funcs/xxhash64.rs
           test "$(git hash-object "$src")" = "a11a98256c6a97d6f58338ec6450b73a01699249"
           cp ../.github/xxhash64-7764/bench.rs spark-expr/benches/xxhash64.rs
-          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 -- 'xxhash64_routing/.*/default$' --noplot --sample-size 20 --warm-up-time 0.5 --measurement-time 1)
+          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 -- 'xxhash64_routing/.*/default$' --noplot --sample-size 20 --warm-up-time 1 --measurement-time 1)
           cargo bench "${args[@]}" --save-baseline main
           cp ../.github/xxhash64-7764/candidate.rs "$src"
-          git diff -- "$src"
+          git -c safe.directory="$GITHUB_WORKSPACE" diff -- "$src"
           cargo bench "${args[@]}" --save-baseline candidate
           cargo bench "${args[@]}" --save-baseline repeat
           python3 - <<'PY'
@@ -78,4 +78,5 @@ jobs:
         working-directory: native
         run: |
           export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cargo bench --locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 -- xxhash64_routing --test
           cargo test --locked --profile ci -p datafusion-comet-spark-expr --lib xxhash64

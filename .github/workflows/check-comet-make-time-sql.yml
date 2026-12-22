@@ -152,16 +152,19 @@ jobs:
                                 val causes = causeChain(err)
                                 assert(causes.exists(e => e.toString.contains(pattern)), err.toString)
                                 if (pattern != "CAST_OVERFLOW") {
-                                  assert(causes.exists {
-                                    case e: CometNativeException => e.toString.contains(pattern)
-                                    case _ => false
-                                  }, causes.mkString(" -> "))
+                                  assert(
+                                    causes.exists {
+                                      case e: CometNativeException => e.toString.contains(pattern)
+                                      case _ => false
+                                    },
+                                    causes.mkString(" -> "))
                                 }
                                 val chain = causes.map(_.getClass.getSimpleName).mkString("->")
                                 val record = s"$ansi $table $pattern $chain"
                                 java.nio.file.Files.writeString(
                                   java.nio.file.Paths.get(System.getenv("MAKE_TIME_EVIDENCE")),
-                                  record + System.lineSeparator(), java.nio.file.StandardOpenOption.APPEND)
+                                  record + System.lineSeparator(),
+                                  java.nio.file.StandardOpenOption.APPEND)
                               }"""
           p.write_text(src.replace(target, target + checks))
           PY

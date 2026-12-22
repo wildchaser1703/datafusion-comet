@@ -1,0 +1,91 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Cross-check xxhash64 controls in reverse order
+on:
+  push:
+    branches: ["verify/comet-8048-controls"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: github.repository == 'wildchaser1703/datafusion-comet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: amd64/rust
+    env:
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: 13299b6479e91f53944c0e9f4fd57fa5eb9adb4f
+          fetch-depth: 3
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Compare PR, main, main, PR on a second runner
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          gitw() { git -c safe.directory="$GITHUB_WORKSPACE" "$@"; }
+          test "$(gitw rev-parse HEAD)" = "13299b6479e91f53944c0e9f4fd57fa5eb9adb4f"
+          test "$(gitw rev-parse HEAD~2)" = "01bf7951e14969a479a338820143e9b42cf92dcc"
+          rustc -Vv
+          lscpu
+          src=spark-expr/src/hash_funcs/xxhash64.rs
+          tests=spark-expr/src/hash_funcs/xxhash64_diff.rs
+          test "$(git hash-object spark-expr/benches/xxhash64.rs)" = "f1a7c1b4e621c450a23c6fce395e5b24ee6a571d"
+          args=(--locked --profile ci -p datafusion-comet-spark-expr --bench xxhash64 --)
+          filter='xxhash64_routing/((list_float64|dict_decimal38)/valid|(map_dict|list_dict_mixed|map_dict_mixed)/random)/default$'
+          settings=(--noplot --sample-size 50 --warm-up-time 1 --measurement-time 3)
+          for tag in pr main repeat repeat_pr; do
+            case "$tag" in
+              main|repeat) rev=HEAD~2 ;;
+              *) rev=HEAD ;;
+            esac
+            for file in "$src" "$tests"; do
+              if ! gitw diff --quiet "$rev" -- "$file"; then
+                gitw show "$rev:native/$file" > "$file"
+              fi
+            done
+            gitw diff --exit-code "$rev" -- "$src" "$tests"
+            cargo bench "${args[@]}" "$filter" "${settings[@]}" --save-baseline "$tag"
+          done
+          python3 - <<'PY'
+          import glob, json
+          files = sorted(glob.glob("target/criterion/xxhash64_routing/**/default/main/estimates.json", recursive=True))
+          assert len(files) == 5, files
+          for f in files:
+              vals = []
+              for tag in ['main','repeat','pr','repeat_pr']:
+                  e = json.load(open(f.replace('/main/', f'/{tag}/')))['median']
+                  ci = e['confidence_interval']
+                  vals.append([round(e['point_estimate'],1),round(ci['lower_bound'],1),round(ci['upper_bound'],1)])
+              print("CONTROL_NS", f, json.dumps(vals))
+          PY

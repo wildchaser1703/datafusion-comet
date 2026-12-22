@@ -187,12 +187,17 @@ fn routing_benchmark(c: &mut Criterion) {
     let times: ArrayRef = Arc::new(Time64NanosecondArray::from_iter_values(
         (0..rows * 2).map(|i| i as i64 * 1_000),
     ));
-    let cases: [(&str, ArrayRef); 9] = [
+    let cases: [(&str, ArrayRef); 11] = [
         ("float32", f32_array(rows, 0.0, |i| i as f32 * 1.5)),
         ("float64", f64_array(rows, 0.0, |i| i as f64 * 1.5)),
         ("decimal38", decimals.slice(0, rows)),
         ("time64_ns", times.slice(0, rows)),
         ("struct", hash_shapes::structs(rows)),
+        ("list_struct", hash_shapes::list_of_struct(rows, 2)),
+        (
+            "list_float64",
+            list(f64_array(rows * 2, 0.0, |i| i as f64 * 1.5)),
+        ),
         ("list_dict", list(dict)),
         ("map_dict", Arc::new(map)),
         ("list_decimal38", list(decimals)),

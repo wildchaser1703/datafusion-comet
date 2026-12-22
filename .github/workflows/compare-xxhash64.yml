@@ -65,7 +65,7 @@ jobs:
           python3 - <<'PY'
           import glob, json
           files = sorted(glob.glob("target/criterion/xxhash64_routing/**/main/estimates.json", recursive=True))
-          assert len(files) == 36, files
+          assert len(files) == 44, files
           for f in files:
               vals = []
               for tag in ['main','candidate','repeat']:

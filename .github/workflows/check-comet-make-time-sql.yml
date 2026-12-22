@@ -15,44 +15,171 @@
 # specific language governing permissions and limitations
 # under the License.
 
-name: Recheck Scala syntax on the make_time patch
+name: Test make_time on Spark 4.1 and 4.2
 on:
   push:
     branches: ["verify/comet-7980-sql-make-time"]
 permissions:
   contents: read
+env:
+  REVISION: 6c91eb8b6d275af3a0ad6ab96c83802f594447b9
 jobs:
-  scalafix-syntactic:
-    name: Lint Scala (syntactic)
+  native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 13
+    timeout-minutes: 45
+    container:
+      image: amd64/rust
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 572a250069f449e37652963fcfbe3774218113a5
+          ref: ${{ env.REVISION }}
           persist-credentials: false
-      - uses: coursier/setup-action@v3
+      - uses: ./.github/actions/setup-builder
         with:
-          jvm: temurin:21
-          apps: ""
-          mirrors: |
-            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
-      - name: Fetch scalafix
+          rust-version: stable
+          jdk-version: '17'
+      - name: Build native library from the patch
+        working-directory: native
         shell: bash
         run: |
           set -eu
-          for attempt in 1 2 3; do
-            if timeout 180 cs launch scalafix:0.14.6 -- --version; then
-              exit 0
-            fi
-            sleep $((attempt * 15))
-          done
-          exit 1
-      - name: Run syntactic scalafix check (no compile)
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$REVISION"
+          cargo fmt --all -- --check
+          cargo build --locked -p datafusion-comet
+          test -s target/debug/libcomet.so
+      - uses: actions/upload-artifact@v7
+        with:
+          name: make-time-lib
+          path: native/target/debug/libcomet.so
+          if-no-files-found: error
+          retention-days: 1
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container:
+      image: amd64/rust
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Test the registration paths and temporal expressions
+        working-directory: native
+        shell: bash
         run: |
-          cs launch --mode offline scalafix:0.14.6 -- \
-            --check \
-            --syntactic \
-            --config .scalafix-syntactic.conf \
-            --exclude '**/target/**' \
-            spark
+          set -eu
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$REVISION"
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cargo test --locked -p datafusion-comet-spark-expr --test test_udf_registration
+          cargo test --locked -p datafusion-comet-spark-expr --lib datetime_funcs::
+  sql:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ["spark-4.1", "spark-4.2"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+      MAVEN_OPTS: -Xmx4G
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: make-time-lib
+          path: native/target/debug/
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Run the unmodified PR fixture in both ANSI modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$REVISION"
+          export SPARK_HOME="$PWD"
+          test -s native/target/debug/libcomet.so
+          grep -F 'expect_native(staticinvoke)' spark/src/test/resources/sql-tests/expressions/datetime/make_time.sql
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp -P"$PROFILE" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite make_time" test | tee "$RUNNER_TEMP/make_time.log"
+          for ansi in true false; do
+            grep -F "expressions/datetime/make_time.sql [spark.sql.ansi.enabled=$ansi]" "$RUNNER_TEMP/make_time.log"
+          done
+          grep -E 'Tests: succeeded [1-9]|Total number of tests run: [1-9]' "$RUNNER_TEMP/make_time.log"
+      - name: Check native plans and exception origins for the column queries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          export MAKE_TIME_EVIDENCE="$RUNNER_TEMP/make-time-evidence"
+          : > "$MAKE_TIME_EVIDENCE"
+          # Only instrument this runner's test harness, after the ordinary test has passed.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("spark/src/test/scala/org/apache/comet/CometSqlFileTestSuite.scala")
+          src = p.read_text()
+          target = "                    val (sparkError, cometError) = checkSparkAnswerMaybeThrows(spark.sql(sql))"
+          assert src.count(target) == 1
+          checks = """
+                              if (sql.contains(" FROM test_make_time")) {
+                                val ansi = spark.conf.get("spark.sql.ansi.enabled")
+                                val table = sql.split(" FROM ").last.trim
+                                val df = spark.sql(sql)
+                                val plan = df.queryExecution.executedPlan
+                                checkCometOperators(stripAQEPlan(plan))
+                                val err = Try(df.collect()).failed.get
+                                assertExpressionImpl(plan, Seq("staticinvoke"), Seq.empty)
+                                val causes = causeChain(err)
+                                assert(causes.exists(e => e.toString.contains(pattern)), err.toString)
+                                if (pattern != "CAST_OVERFLOW") {
+                                  assert(causes.exists {
+                                    case e: CometNativeException => e.toString.contains(pattern)
+                                    case _ => false
+                                  }, causes.mkString(" -> "))
+                                }
+                                val chain = causes.map(_.getClass.getSimpleName).mkString("->")
+                                val record = s"$ansi $table $pattern $chain"
+                                java.nio.file.Files.writeString(
+                                  java.nio.file.Paths.get(System.getenv("MAKE_TIME_EVIDENCE")),
+                                  record + System.lineSeparator(), java.nio.file.StandardOpenOption.APPEND)
+                              }"""
+          p.write_text(src.replace(target, target + checks))
+          PY
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp -P"$PROFILE" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite make_time" test
+          cat "$MAKE_TIME_EVIDENCE"
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import os
+          seen = Counter(tuple(l.split()[:3]) for l in Path(os.environ["MAKE_TIME_EVIDENCE"]).read_text().splitlines())
+          fields = {"": "SecondOfMinute", "_bad_hour": "HourOfDay", "_bad_minute": "MinuteOfHour",
+                    "_bad_second": "SecondOfMinute", "_large_seconds": "SecondOfMinute",
+                    "_negative_seconds_bad_hour": "SecondOfMinute"}
+          expected = Counter((mode, "test_make_time"+suffix, field)
+                             for mode in ("true", "false") for suffix, field in fields.items())
+          expected[("true", "test_make_time_bigint_overflow", "CAST_OVERFLOW")] = 2
+          expected[("false", "test_make_time_bigint_overflow", "HourOfDay")] = 2
+          assert seen == expected, (expected - seen, seen - expected)
+          print("Verified 16 column error executions, including both ANSI modes and both BIGINT paths.")
+          PY

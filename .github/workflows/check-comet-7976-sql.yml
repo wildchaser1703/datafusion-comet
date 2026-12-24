@@ -1,0 +1,114 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Check native contains on supported Spark releases
+on:
+  push:
+    branches: ["verify/comet-7976-sql"]
+permissions:
+  actions: read
+  contents: read
+env:
+  REVISION: 53d456d9fd0c896f0f5fdeddb730b6427480ede5
+jobs:
+  sql:
+    if: github.repository == 'wildchaser1703/datafusion-comet'
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ["spark-3.5", "spark-4.0", "spark-4.1", "spark-4.2"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      SPARK_LOCAL_HOSTNAME: localhost
+      SPARK_LOCAL_IP: 127.0.0.1
+      MAVEN_OPTS: -Xmx4G
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-lib-spark-4.1.3-jdk17
+          run-id: 51537568719
+          github-token: ${{ github.token }}
+          path: native/target/release/
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - name: Compare the contains fixture with Spark and require native plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$REVISION"
+          export SPARK_HOME="$PWD"
+          test -s native/target/release/libcomet.so
+          sha256sum native/target/release/libcomet.so
+          fixture=expressions/string/contains.sql
+          grep -Fx 'query expect_native(staticinvoke)' "spark/src/test/resources/sql-tests/$fixture"
+          grep -Fx 'query expect_native(contains)' "spark/src/test/resources/sql-tests/$fixture"
+          profiles=(-Prelease -P"$PROFILE")
+          if [[ "$PROFILE" = spark-3.5 ]]; then profiles+=(-Pscala-2.12); fi
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp "${profiles[@]}" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite expressions/string/contains.sql" test | tee "$RUNNER_TEMP/contains.log"
+          grep -F "sql-file: $fixture" "$RUNNER_TEMP/contains.log"
+          grep -E 'Tests: succeeded [1-9]|Total number of tests run: [1-9]' "$RUNNER_TEMP/contains.log"
+          if grep -F "SKIPPED" "$RUNNER_TEMP/contains.log" | grep -Fq "$fixture"; then exit 1; fi
+      - name: Check whether Spark folds the two-literal benchmark with normal optimizer rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SPARK_HOME="$PWD"
+          # Add a runner-only plan check after exercising the unchanged PR fixture.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("spark/src/test/scala/org/apache/comet/CometSqlFileTestSuite.scala")
+          source = path.read_text()
+          anchor = '  // Discover and register all .sql test files'
+          assert source.count(anchor) == 1
+          check = """
+            test("contains_7976_folding") {
+              val excluded = spark.conf.get("spark.sql.optimizer.excludedRules", "")
+              assert(!excluded.contains("ConstantFolding"), excluded)
+              val df = spark.sql(
+                "SELECT id, contains('datafusion-comet', 'comet') AS matched FROM range(3)")
+              val plan = df.queryExecution.optimizedPlan
+              val output = plan.expressions.find(_.references.isEmpty)
+              assert(output.exists(_.exists {
+                case Literal(true, _) => true
+                case _ => false
+              }), plan.toString)
+              assert(df.collect().map(_.getBoolean(1)).toSeq == Seq(true, true, true))
+              info(s"Contains folded on Spark ${org.apache.spark.SPARK_VERSION} to ${plan.toString}")
+            }
+
+          """
+          path.write_text(source.replace(anchor, check + anchor))
+          PY
+          profiles=(-Prelease -P"$PROFILE")
+          if [[ "$PROFILE" = spark-3.5 ]]; then profiles+=(-Pscala-2.12); fi
+          dev/ci/mvn-retry.sh ./mvnw -B -ntp "${profiles[@]}" -Dtest=none \
+            -Dsuites="org.apache.comet.CometSqlFileTestSuite contains_7976_folding" test | tee "$RUNNER_TEMP/fold.log"
+          grep -F 'Contains folded on Spark' "$RUNNER_TEMP/fold.log"
+          grep -E 'Tests: succeeded [1-9]|Total number of tests run: [1-9]' "$RUNNER_TEMP/fold.log"

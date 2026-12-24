@@ -49,7 +49,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: native-lib-spark-4.1.3-jdk17
+          # The PR build produced this artifact. Use the exact ID from that run.
+          artifact-ids: '17748443962'
+          merge-multiple: true
           run-id: 51537568719
           github-token: ${{ github.token }}
           path: native/target/release/
@@ -64,6 +66,7 @@ jobs:
           test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$REVISION"
           export SPARK_HOME="$PWD"
           test -s native/target/release/libcomet.so
+          echo 'f5e2b7af8f8d08e2a916840007f411799da8bdabe85aa98a5c6c9775ea928aa0  native/target/release/libcomet.so' | sha256sum -c -
           sha256sum native/target/release/libcomet.so
           fixture=expressions/string/contains.sql
           grep -Fx 'query expect_native(staticinvoke)' "spark/src/test/resources/sql-tests/$fixture"

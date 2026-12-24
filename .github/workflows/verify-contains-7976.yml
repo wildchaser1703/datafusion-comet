@@ -1,0 +1,94 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Compare SparkContains with Comet before 7976
+on:
+  push:
+    branches: ["verify/comet-7976-contains"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'wildchaser1703/datafusion-comet'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    container:
+      image: amd64/rust
+    env:
+      RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 8
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: '17'
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Compare the original kernel with the locked dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE"
+          git merge-base --is-ancestor 6cbd07f8dbfcfb468c4b36b5f430fd7d6de94d38 HEAD
+          git diff --exit-code 6cbd07f8dbfcfb468c4b36b5f430fd7d6de94d38 HEAD -- native/spark-expr/src native/Cargo.lock native/Cargo.toml
+          git diff --check 6cbd07f8dbfcfb468c4b36b5f430fd7d6de94d38 HEAD
+          cd "$(git rev-parse --show-toplevel)/native"
+          if [[ -n "${JAVA_HOME:-}" ]]; then
+            export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+            if [[ "$(uname -s)" == Darwin ]]; then export DYLD_LIBRARY_PATH="$JAVA_HOME/lib/server:${DYLD_LIBRARY_PATH:-}"; fi
+          fi
+          test "$(git hash-object spark-expr/src/string_funcs/contains.rs)" = "545d1475600f58045f3fe864fe5d79d132483af5"
+          rustc -Vv
+          cargo -V
+          if command -v lscpu >/dev/null; then lscpu; fi
+          cfg=(--locked --profile ci -p datafusion-comet-spark-expr)
+          rustfmt --edition 2021 --check spark-expr/tests/contains_diff.rs spark-expr/benches/contains.rs
+          cargo test "${cfg[@]}" --lib string_funcs::contains
+          cargo test "${cfg[@]}" --test contains_diff
+          cargo clippy "${cfg[@]}" --test contains_diff --bench contains -- -D warnings
+          args=(--bench contains -- --noplot --sample-size 30 --warm-up-time 1 --measurement-time 2)
+          unset REVERSE_ORDER
+          cargo bench "${cfg[@]}" "${args[@]}" --save-baseline forward
+          REVERSE_ORDER=1 cargo bench "${cfg[@]}" "${args[@]}" --save-baseline reverse
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          root = pathlib.Path(json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"]))["target_directory"])
+          dest = pathlib.Path(os.environ.get("CRITERION_HOME",root / "criterion"))
+          records={}
+          for path in dest.rglob("forward/benchmark.json"):
+              meta=json.loads(path.read_text())
+              group=meta["group_id"]
+              if not group.startswith("contains/"): continue
+              name=meta["function_id"]
+              def summary(tag):
+                  est=json.loads((path.parents[1]/tag/"estimates.json").read_text())["median"]
+                  return tuple(round(x,2) for x in (est["point_estimate"],est["confidence_interval"]["lower_bound"],est["confidence_interval"]["upper_bound"]))
+              records.setdefault(group,{})[name]=[summary("forward"),summary("reverse")]
+          assert len(records)==21, list(records)
+          for key, data in sorted(records.items()):
+              old = 'comet_expanded' if key.endswith('binary_scalar') else 'comet'
+              assert set(data)=={old,'spark'}, (key, data)
+              print("MEDIAN_NS",key,json.dumps(data,sort_keys=True))
+          PY

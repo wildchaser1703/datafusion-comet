@@ -87,18 +87,19 @@ jobs:
           source = path.read_text()
           anchor = '  // Discover and register all .sql test files'
           assert source.count(anchor) == 1
-          check = """
-            test("contains_7976_folding") {
+          check = """  test("contains_7976_folding") {
               val excluded = spark.conf.get("spark.sql.optimizer.excludedRules", "")
               assert(!excluded.contains("ConstantFolding"), excluded)
-              val df = spark.sql(
-                "SELECT id, contains('datafusion-comet', 'comet') AS matched FROM range(3)")
+              val df =
+                spark.sql("SELECT id, contains('datafusion-comet', 'comet') AS matched FROM range(3)")
               val plan = df.queryExecution.optimizedPlan
               val output = plan.expressions.find(_.references.isEmpty)
-              assert(output.exists(_.exists {
-                case Literal(true, _) => true
-                case _ => false
-              }), plan.toString)
+              assert(
+                output.exists(_.exists {
+                  case Literal(true, _) => true
+                  case _ => false
+                }),
+                plan.toString)
               assert(df.collect().map(_.getBoolean(1)).toSeq == Seq(true, true, true))
               info(s"Contains folded on Spark ${org.apache.spark.SPARK_VERSION} to ${plan.toString}")
             }
